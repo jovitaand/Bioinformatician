@@ -2,7 +2,7 @@
 
 ## Islet transcriptomics: control vs T2D candidate-gene pipeline
 
-`analysis/islet_T2D_pipeline.Rmd`: an R Markdown notebook that, for a GEO series:
+`analysis/islet_T2D_pipeline.ipynb` (Jupyter, R kernel) and `analysis/islet_T2D_pipeline.Rmd` (RStudio) contain the same pipeline. For a GEO series, they:
 
 1. loads the libraries
 2. downloads the supplementary count matrix and the sample metadata from GEO
@@ -18,13 +18,24 @@ Figures go to `results/<GSE>/figures/`, tables to `results/<GSE>/tables/`, and t
 
 ### Run it
 
+**Jupyter:** the R kernel must be installed once, from R:
+
+```r
+install.packages("IRkernel"); IRkernel::installspec()
+```
+
+Then open `analysis/islet_T2D_pipeline.ipynb`, choose the **R** kernel and run the cells in order.
+In the notebook, change the settings in the `params <- list(...)` cell near the top.
+
+**RStudio:** knit the `.Rmd`, or from the console:
+
 ```r
 rmarkdown::render("analysis/islet_T2D_pipeline.Rmd")
 ```
 
 ### Re-use it for another GEO series
 
-Change the `params:` in the YAML header: `gse`, `counts_pattern`, `sample_id_regex`, `group_column`, `group_levels`, `control_label`, `case_label`, `ins_subset_column`.
+Change the settings (the `params` cell in the notebook, or the YAML header in the `.Rmd`): `gse`, `counts_pattern`, `sample_id_regex`, `group_column`, `group_levels`, `control_label`, `case_label`, `ins_subset_column`.
 You can also pass them without editing the file:
 
 ```r
