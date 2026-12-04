@@ -1,0 +1,894 @@
+---
+title: "Islet transcriptomics: control vs T2D — QC, Seurat object, annotation, candidate-gene analysis"
+subtitle: "Template run on GSE164416 (Wigger et al., Nat Metab 2021)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+params:
+  # ---- Change these to re-use the notebook for another GEO series ----
+  gse: "GSE164416"
+  counts_pattern: "htseq_counts"      # regex that picks the count matrix out of the GEO supplementary files
+  data_dir: "data"                    # downloads go to data/<GSE>/
+  results_dir: "results"              # figures + tables go to results/<GSE>/
+  metadata_file: ""                   # optional CSV that replaces the GEO series-matrix metadata
+  clinical_file: ""                   # optional CSV/XLSX with donor age / sex / BMI (paper Supplementary Table 1)
+  sample_id_regex: "DP[0-9]+"         # pattern shared by count-matrix column names and GEO sample titles
+  group_column: "diabetes_status"     # metadata column holding the disease group
+  group_levels: !r c("ND", "IGT", "T3cD", "T2D")
+  control_label: "ND"
+  case_label: "T2D"
+  ins_subset_column: "in_ins_filtered_data_subset"   # GEO flag for the paper's 92-sample restricted cohort
+  min_mean_count: 5                   # paper: remove genes with < 5 mean raw reads
+  fc_cutoff: 1.5                      # paper: FC > 1.5 ...
+  fdr_cutoff: 0.05                    # ... and FDR <= 0.05
+  n_pcs: 15
+  cluster_resolution: 0.6
+  seed: 42
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 6, dpi = 120)
+```
+
+# Read this first: what kind of data this is
+
+GSE164416 is **bulk RNA-seq**. Each column of the count matrix is one
+laser-capture-microdissected islet sample from one living donor
+(133 donors: 18 ND, 41 IGT, 35 T3cD, 39 T2D). There are **no single cells**.
+
+That changes how each step of the plan works:
+
+| Planned step | What it means for this dataset |
+|---|---|
+| Seurat object with "all cells" in the metadata | Seurat object whose columns are the **133 donor samples**; all GEO + QC + clinical fields go in `meta.data`. |
+| Clustering + UMAP | Clusters of **samples** with similar whole-islet profiles. The paper showed these differ in cell make-up (beta-rich, alpha-rich (GCG/TTR), PP-rich (PPY), exocrine-contaminated (PRSS1)). |
+| Annotation with the Human Protein Atlas | Each **sample cluster** is labelled by the islet/pancreas cell type whose HPA marker genes dominate it (e.g. "Beta-cell rich"). |
+| Pseudobulk at donor level | Not needed: each sample already **is** one donor's bulk profile. Control vs T2D is tested directly at donor level (limma-voom, as in the paper). |
+
+If a later GEO series *is* single-cell, use the **Appendix** at the end: it
+has the cell-level QC, clustering and true pseudobulk code.
+
+Candidate genes (from the handwritten list), as official HGNC symbols:
+
+| Name in notes | HGNC symbol |
+|---|---|
+| ERG | ERG |
+| CD31 | PECAM1 |
+| VE-cadherin | CDH5 |
+| eNOS | NOS3 |
+| VCAM1 | VCAM1 |
+| ICAM1 | ICAM1 |
+| HIF-1α | HIF1A |
+| ANGPT2 | ANGPT2 |
+
+Most of these are endothelial genes. Islet samples differ in how many
+endothelial cells they contain, so Step 11 also runs a check adjusted for
+endothelial content.
+
+# Step 1 — Load libraries
+
+Run the install block **once** (it is set to `eval=FALSE`).
+
+```{r install, eval=FALSE}
+# CRAN packages
+install.packages(c("Seurat", "ggplot2", "dplyr", "tidyr", "patchwork",
+                   "pheatmap", "ggrepel", "data.table", "readxl", "uwot"))
+# Bioconductor packages
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+BiocManager::install(c("GEOquery", "DESeq2", "limma", "edgeR", "org.Hs.eg.db"))
+```
+
+```{r libraries}
+suppressPackageStartupMessages({
+  library(GEOquery)      # download GEO supplementary files + sample metadata
+  library(data.table)    # fast reading of large text files
+  library(DESeq2)        # size-factor normalisation + VST (as in the paper)
+  library(edgeR)         # TMM normalisation for voom
+  library(limma)         # limma-voom differential expression (as in the paper)
+  library(org.Hs.eg.db)  # Ensembl ID -> gene symbol
+  library(AnnotationDbi)
+  library(Seurat)        # object, PCA, clustering, UMAP, DotPlot
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(patchwork)
+  library(pheatmap)
+  library(ggrepel)
+})
+
+set.seed(params$seed)
+gse <- params$gse
+
+# Folder layout: data/<GSE>/ for downloads, results/<GSE>/{figures,tables}/ for output
+data_dir <- file.path(params$data_dir, gse)
+fig_dir  <- file.path(params$results_dir, gse, "figures")
+tab_dir  <- file.path(params$results_dir, gse, "tables")
+for (d in c(data_dir, fig_dir, tab_dir)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+# Small helper to save every figure as PNG + PDF
+save_plot <- function(p, name, w = 8, h = 6) {
+  ggsave(file.path(fig_dir, paste0(name, ".png")), p, width = w, height = h, dpi = 300)
+  ggsave(file.path(fig_dir, paste0(name, ".pdf")), p, width = w, height = h)
+  invisible(p)
+}
+
+# Candidate gene list (names from the notes -> HGNC symbols)
+candidate_genes <- c("ERG" = "ERG", "CD31" = "PECAM1", "VE-cadherin" = "CDH5",
+                     "eNOS" = "NOS3", "VCAM1" = "VCAM1", "ICAM1" = "ICAM1",
+                     "HIF-1a" = "HIF1A", "ANGPT2" = "ANGPT2")
+sessionInfo()$R.version$version.string
+```
+
+# Step 2 — Download the data from GEO
+
+Two things are needed from the GEO page
+(<https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE164416>):
+
+1. **Supplementary file** `GSE164416_DP_htseq_counts.txt.gz`: the gene × sample count matrix.
+2. **Series matrix**: the per-sample metadata (diabetes status, INS-subset flag, library prep date).
+
+`GSE164416_RAW.tar` holds the same counts as one file per sample, so it isn't needed.
+
+> If the download fails (a firewall, for example), download the file by hand from the
+> GEO page's "Supplementary file" table and put it in `data/GSE164416/`. The code
+> below finds it there.
+
+```{r download-counts}
+counts_path <- list.files(data_dir, pattern = params$counts_pattern,
+                          recursive = TRUE, full.names = TRUE)
+if (length(counts_path) == 0) {
+  # getGEOSuppFiles() downloads into data_dir/<GSE>/
+  getGEOSuppFiles(gse, baseDir = params$data_dir, filter_regex = params$counts_pattern)
+  counts_path <- list.files(data_dir, pattern = params$counts_pattern,
+                            recursive = TRUE, full.names = TRUE)
+}
+counts_path <- counts_path[1]
+counts_path
+```
+
+```{r download-metadata}
+if (nzchar(params$metadata_file)) {
+  # Your own metadata table (useful when GEO metadata is incomplete)
+  meta_raw <- read.csv(params$metadata_file, check.names = FALSE, stringsAsFactors = FALSE)
+} else {
+  # getGEO() returns a list of ExpressionSets (one per platform); pData() is the sample table
+  geo <- getGEO(gse, GSEMatrix = TRUE, destdir = data_dir, getGPL = FALSE)
+  meta_raw <- do.call(rbind, lapply(geo, function(es) pData(es)))
+}
+dim(meta_raw)
+```
+
+# Step 3 — Explore the data (EDA)
+
+## 3a. The count matrix
+
+```{r read-counts}
+counts_dt <- fread(counts_path, data.table = FALSE)
+dim(counts_dt)
+counts_dt[1:5, 1:min(6, ncol(counts_dt))]
+```
+
+```{r counts-structure}
+# First column = gene IDs (Ensembl, no version per the GEO record). htseq-count
+# also writes summary rows starting with "__" (e.g. __no_feature): drop them.
+gene_ids <- counts_dt[[1]]
+cat("Example gene IDs:", head(gene_ids, 3), "\n")
+cat("htseq summary rows:", sum(grepl("^__", gene_ids)), "\n")
+
+counts_raw <- as.matrix(counts_dt[!grepl("^__", gene_ids), -1])
+rownames(counts_raw) <- gene_ids[!grepl("^__", gene_ids)]
+storage.mode(counts_raw) <- "integer"
+
+cat("Genes:", nrow(counts_raw), " Samples:", ncol(counts_raw), "\n")
+cat("Column names (first 10):", head(colnames(counts_raw), 10), "\n")
+cat("Any NA counts:", anyNA(counts_raw), "\n")
+cat("Any negative counts:", any(counts_raw < 0, na.rm = TRUE), "\n")
+cat("Integer counts (raw, not normalised):", all(counts_raw == round(counts_raw)), "\n")
+summary(colSums(counts_raw))
+```
+
+## 3b. The metadata: which columns are there?
+
+```{r meta-columns}
+colnames(meta_raw)
+```
+
+GEO stores the useful fields in columns ending in `:ch1`
+(e.g. `diabetes status:ch1`). Keep those plus title/accession and clean the names.
+
+```{r meta-clean}
+ch1_cols <- grep(":ch1$", colnames(meta_raw), value = TRUE)
+keep     <- intersect(c("title", "geo_accession", "source_name_ch1", ch1_cols), colnames(meta_raw))
+meta <- meta_raw[, keep, drop = FALSE]
+colnames(meta) <- colnames(meta) |>
+  sub(":ch1$", "", x = _) |>
+  tolower() |>
+  gsub("[^a-z0-9]+", "_", x = _) |>
+  gsub("^_|_$", "", x = _)
+
+str(meta)
+# How many distinct values does each column have? (tells you which are categorical)
+sapply(meta, function(x) length(unique(x)))
+```
+
+```{r meta-tables}
+table(meta[[params$group_column]], useNA = "ifany")
+if (params$ins_subset_column %in% colnames(meta))
+  table(group = meta[[params$group_column]], INS_subset = meta[[params$ins_subset_column]])
+```
+
+## 3c. Match count columns to metadata rows
+
+The count matrix uses donor IDs (e.g. `DP002`); GEO uses GSM accessions with
+titles like `Islets_DP002_T3cD`. Pull the shared donor ID out of both.
+
+```{r match-samples}
+extract_id <- function(x) regmatches(x, regexpr(params$sample_id_regex, x))
+meta$sample_id <- vapply(meta$title, function(t) {
+  m <- extract_id(t); if (length(m)) m else NA_character_ }, character(1))
+count_ids <- vapply(colnames(counts_raw), function(t) {
+  m <- extract_id(t); if (length(m)) m else t }, character(1))
+
+cat("In counts but not metadata:", setdiff(count_ids, meta$sample_id), "\n")
+cat("In metadata but not counts:", setdiff(meta$sample_id, count_ids), "\n")
+
+colnames(counts_raw) <- count_ids
+common <- intersect(count_ids, meta$sample_id)
+counts_raw <- counts_raw[, common]
+meta <- meta[match(common, meta$sample_id), ]
+rownames(meta) <- meta$sample_id
+stopifnot(identical(colnames(counts_raw), rownames(meta)))
+cat("Matched samples:", length(common), "\n")
+```
+
+## 3d. Tidy the metadata types
+
+```{r meta-types}
+meta$group <- factor(meta[[params$group_column]], levels = params$group_levels)
+if (params$ins_subset_column %in% colnames(meta))
+  meta$ins_subset_geo <- as.logical(toupper(meta[[params$ins_subset_column]]))
+if ("library_prep_date" %in% colnames(meta)) {
+  meta$library_prep_date <- as.Date(meta$library_prep_date, format = "%d/%m/%Y")
+  meta$library_prep_year <- factor(format(meta$library_prep_date, "%Y"))
+}
+table(meta$group, useNA = "ifany")
+```
+
+## 3e. Optional: add clinical covariates (age, sex, BMI)
+
+The paper adjusts every test for **age, sex and BMI**, but GEO doesn't hold
+them. They are in the paper's **Supplementary Table 1**
+(<https://doi.org/10.1038/s42255-021-00420-9>, "Supplementary information").
+Save it as CSV/XLSX with one row per donor and a column containing the `DP…` ID,
+then set `clinical_file` in the YAML header. Without it, sex is inferred from
+expression (Step 4) and age and BMI are left out.
+
+```{r clinical}
+if (nzchar(params$clinical_file)) {
+  clin <- if (grepl("\\.xlsx?$", params$clinical_file)) {
+    as.data.frame(readxl::read_excel(params$clinical_file))
+  } else read.csv(params$clinical_file, check.names = FALSE)
+  colnames(clin) <- tolower(gsub("[^A-Za-z0-9]+", "_", colnames(clin)))
+  id_col <- names(which(sapply(clin, function(x) any(grepl(params$sample_id_regex, x)))))[1]
+  clin$sample_id <- vapply(as.character(clin[[id_col]]), function(t) {
+    m <- extract_id(t); if (length(m)) m else NA_character_ }, character(1))
+  print(colnames(clin))   # check the names, then adjust the lines below if needed
+  meta <- left_join(meta, clin[, setdiff(colnames(clin), id_col)], by = "sample_id")
+  rownames(meta) <- meta$sample_id
+}
+```
+
+# Step 4 — Gene annotation and quality control
+
+## 4a. Ensembl IDs → gene symbols
+
+```{r annotate-genes}
+symbols <- mapIds(org.Hs.eg.db, keys = rownames(counts_raw), keytype = "ENSEMBL",
+                  column = "SYMBOL", multiVals = "first")
+cat("Genes without a symbol:", sum(is.na(symbols)), "of", length(symbols), "\n")
+
+# Keep genes with a symbol; where two Ensembl IDs share a symbol keep the higher-expressed one
+gene_tbl <- data.frame(ensembl = rownames(counts_raw), symbol = symbols,
+                       mean_count = rowMeans(counts_raw)) |>
+  filter(!is.na(symbol)) |>
+  group_by(symbol) |> slice_max(mean_count, n = 1, with_ties = FALSE) |> ungroup()
+counts_sym <- counts_raw[gene_tbl$ensembl, ]
+rownames(counts_sym) <- gene_tbl$symbol
+dim(counts_sym)
+
+# Are all candidate genes present?
+data.frame(note_name = names(candidate_genes), symbol = candidate_genes,
+           present = candidate_genes %in% rownames(counts_sym))
+```
+
+## 4b. Per-sample QC metrics
+
+The paper's QC (Methods, "RNA-seq quality control"):
+
+* number of detected genes (raw count > 0);
+* exocrine contamination screen (PRSS1);
+* which gene has the **highest normalised count**: the restricted cohort keeps
+  samples where it is **INS**; one sample topped by **MALAT1** was excluded;
+  others were topped by GCG/TTR (alpha) or PPY (gamma).
+
+```{r qc-metrics}
+sf <- DESeq2::estimateSizeFactorsForMatrix(counts_sym)
+norm_counts <- sweep(counts_sym, 2, sf, "/")
+
+qc <- data.frame(
+  sample_id      = colnames(counts_sym),
+  lib_size       = colSums(counts_sym),
+  n_detected     = colSums(counts_sym > 0),
+  size_factor    = sf,
+  top_gene       = rownames(norm_counts)[apply(norm_counts, 2, which.max)],
+  pct_INS        = 100 * counts_sym["INS", ]   / colSums(counts_sym),
+  pct_PRSS1      = if ("PRSS1" %in% rownames(counts_sym)) 100 * counts_sym["PRSS1", ] / colSums(counts_sym) else NA,
+  pct_mito       = 100 * colSums(counts_sym[grep("^MT-", rownames(counts_sym)), , drop = FALSE]) / colSums(counts_sym)
+)
+qc$ins_top      <- qc$top_gene == "INS"
+# Outlier flag: fewer detected genes than median - 3 MAD
+qc$low_detected <- qc$n_detected < median(qc$n_detected) - 3 * mad(qc$n_detected)
+
+table(top_gene = qc$top_gene)
+summary(qc[, c("lib_size", "n_detected", "pct_INS", "pct_PRSS1", "pct_mito")])
+```
+
+## 4c. Infer sex from expression (if not supplied)
+
+```{r infer-sex}
+y_genes <- intersect(c("RPS4Y1", "DDX3Y", "KDM5D", "UTY", "EIF1AY"), rownames(norm_counts))
+qc$XIST_log   <- log2(norm_counts["XIST", ] + 1)
+qc$Ychrom_log <- log2(colMeans(norm_counts[y_genes, , drop = FALSE]) + 1)
+qc$sex_inferred <- ifelse(qc$Ychrom_log > qc$XIST_log, "M", "F")
+table(qc$sex_inferred)
+
+meta <- cbind(meta, qc[rownames(meta), setdiff(colnames(qc), "sample_id")])
+if (!"sex" %in% colnames(meta)) meta$sex <- meta$sex_inferred
+meta$sex <- factor(toupper(substr(meta$sex, 1, 1)))
+```
+
+## 4d. QC plots
+
+```{r qc-plots, fig.width=12, fig.height=8}
+p1 <- ggplot(meta, aes(group, lib_size / 1e6, fill = group)) +
+  geom_boxplot(outlier.shape = NA) + geom_jitter(width = .2, size = 1) +
+  labs(y = "Library size (M reads)", x = NULL) + theme_bw() + theme(legend.position = "none")
+p2 <- ggplot(meta, aes(group, n_detected, fill = group)) +
+  geom_boxplot(outlier.shape = NA) + geom_jitter(width = .2, size = 1) +
+  geom_hline(yintercept = median(meta$n_detected) - 3 * mad(meta$n_detected), linetype = 2, colour = "red") +
+  labs(y = "Detected genes (count > 0)", x = NULL) + theme_bw() + theme(legend.position = "none")
+p3 <- ggplot(meta, aes(pct_INS, pct_PRSS1, colour = top_gene)) + geom_point() +
+  labs(x = "% reads INS", y = "% reads PRSS1 (exocrine)", colour = "Top gene") + theme_bw()
+p4 <- ggplot(meta, aes(XIST_log, Ychrom_log, colour = sex_inferred)) + geom_point() +
+  geom_abline(linetype = 2) + labs(x = "log2 XIST", y = "log2 mean chrY genes", colour = "Sex") + theme_bw()
+qc_fig <- (p1 | p2) / (p3 | p4) + plot_annotation(title = paste(gse, "— sample QC"))
+qc_fig
+save_plot(qc_fig, "00_QC_overview", 12, 8)
+```
+
+## 4e. Restricted (INS-filtered) cohort
+
+```{r ins-subset}
+if ("ins_subset_geo" %in% colnames(meta)) {
+  print(table(GEO_flag = meta$ins_subset_geo, INS_is_top_gene = meta$ins_top))
+  meta$ins_subset <- meta$ins_subset_geo          # use the authors' own flag
+} else {
+  meta$ins_subset <- meta$ins_top & !meta$low_detected
+}
+table(group = meta$group, ins_subset = meta$ins_subset)
+write.csv(meta, file.path(tab_dir, "sample_metadata_with_QC.csv"), row.names = FALSE)
+```
+
+## 4f. Gene filter
+
+```{r gene-filter}
+passes_filter <- rowMeans(counts_sym) >= params$min_mean_count
+cat("Genes passing the filter (mean raw count >=", params$min_mean_count, "):", sum(passes_filter),
+    "of", nrow(counts_sym), "\n")
+# The candidate genes are kept even if they fail the filter, so every plot and test
+# still shows them. A candidate that fails it is lowly expressed: interpret it with care.
+low_cand <- intersect(candidate_genes, rownames(counts_sym)[!passes_filter])
+if (length(low_cand)) warning("Candidate genes below the expression filter (kept anyway): ",
+                              paste(low_cand, collapse = ", "))
+keep_genes <- passes_filter | rownames(counts_sym) %in% candidate_genes
+counts_f <- counts_sym[keep_genes, ]
+```
+
+# Step 5 — Normalisation (as in the paper: DESeq2 size factors + VST)
+
+```{r normalise}
+dds <- DESeqDataSetFromMatrix(countData = counts_f, colData = meta, design = ~ 1)
+dds <- estimateSizeFactors(dds)
+# variance-stabilising transformation (vst() needs > 1000 genes; fall back for small matrices)
+vsd <- if (nrow(dds) > 1000) vst(dds, blind = TRUE) else varianceStabilizingTransformation(dds, blind = TRUE)
+vst_mat  <- assay(vsd)
+norm_mat <- counts(dds, normalized = TRUE)
+log2_mat <- log2(norm_mat + 1)          # used for bar graphs / boxplots
+
+# Check: sample density curves should overlap after normalisation
+dens <- as.data.frame(vst_mat) |> pivot_longer(everything(), names_to = "sample", values_to = "vst") |>
+  left_join(meta[, c("sample_id", "group")], by = c("sample" = "sample_id"))
+p_dens <- ggplot(dens, aes(vst, group = sample, colour = group)) + geom_density(linewidth = .2) +
+  theme_bw() + labs(title = "VST expression distribution per sample", x = "VST expression")
+p_dens
+save_plot(p_dens, "01_VST_density")
+```
+
+# Step 6 — Build the Seurat object
+
+* assay **RNA**: `counts` = raw counts; `data` = natural-log(normalised + 1),
+  the scale Seurat's `DotPlot`, `FeaturePlot` and `FindMarkers` expect;
+* assay **VST**: DESeq2 VST values, used for PCA / clustering / UMAP;
+* `meta.data`: **every sample** with its GEO fields, QC metrics and covariates.
+
+```{r seurat-object}
+obj <- CreateSeuratObject(counts = as(counts_f, "dgCMatrix"), project = gse,
+                          meta.data = meta, min.cells = 0, min.features = 0)
+obj <- SetAssayData(obj, assay = "RNA", layer = "data",
+                    new.data = as(log1p(norm_mat), "dgCMatrix"))
+obj[["VST"]] <- CreateAssay5Object(data = as(vst_mat, "dgCMatrix"))
+obj
+head(obj@meta.data)
+```
+
+# Step 7 — Dimensionality reduction, clustering, UMAP
+
+```{r pca}
+DefaultAssay(obj) <- "VST"
+rv <- apply(vst_mat, 1, var)
+VariableFeatures(obj) <- names(sort(rv, decreasing = TRUE))[1:2000]
+obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+n_pcs_max <- min(30, ncol(obj) - 1)
+obj <- RunPCA(obj, npcs = n_pcs_max, verbose = FALSE)
+ElbowPlot(obj, ndims = n_pcs_max) + ggtitle("Choose n_pcs where the curve flattens")
+```
+
+```{r cluster-umap}
+dims <- 1:min(params$n_pcs, n_pcs_max)
+k    <- min(10, ncol(obj) - 1)                      # small k: only ~100 samples
+obj <- FindNeighbors(obj, dims = dims, k.param = k, verbose = FALSE)
+obj <- FindClusters(obj, resolution = params$cluster_resolution, random.seed = params$seed, verbose = FALSE)
+obj <- RunUMAP(obj, dims = dims, n.neighbors = min(15, ncol(obj) - 1),
+               seed.use = params$seed, verbose = FALSE)
+table(cluster = obj$seurat_clusters, group = obj$group)
+```
+
+### UMAP 1 — unlabelled clusters
+
+```{r umap1}
+u1 <- DimPlot(obj, reduction = "umap", group.by = "seurat_clusters", label = TRUE,
+              pt.size = 2.5, label.size = 6) +
+  ggtitle(paste(gse, "— sample clusters (unlabelled)"))
+u1
+save_plot(u1, "02_UMAP_clusters_unlabelled")
+```
+
+# Step 8 — Annotate clusters (marker dot plot + Human Protein Atlas)
+
+## 8a. Pancreatic islet / pancreas marker panel
+
+Markers come from the HPA single-cell type atlas for pancreas
+(<https://www.proteinatlas.org/humanproteome/single+cell/single+cell+type>; search
+e.g. `GCG` and open "Single cell type") and from the human islet
+single-cell papers (Segerstolpe 2016, Baron 2016, Xin 2016, the paper's deconvolution reference).
+
+```{r marker-panel}
+islet_markers <- list(
+  Beta        = c("INS", "IAPP", "MAFA", "NPTX2", "DLK1", "ADCYAP1"),
+  Alpha       = c("GCG", "TTR", "IRX2", "ARX", "TM4SF4", "LOXL4"),
+  Delta       = c("SST", "HHEX", "LEPR", "RBP4"),
+  `PP/Gamma`  = c("PPY", "SERTM1", "CARTPT", "ETV1"),
+  Epsilon     = c("GHRL"),
+  Acinar      = c("PRSS1", "CPA1", "CELA3A", "CTRB2", "PNLIP", "REG1A"),
+  Ductal      = c("KRT19", "CFTR", "SOX9", "MMP7", "SPP1"),
+  Endothelial = c("PLVAP", "FLT1", "KDR", "ESM1", "PECAM1", "CDH5"),
+  Stellate    = c("PDGFRB", "COL1A1", "SPARC", "RGS5"),
+  Immune      = c("PTPRC", "CD68", "C1QB")
+)
+islet_markers <- lapply(islet_markers, intersect, rownames(obj))
+islet_markers <- islet_markers[lengths(islet_markers) > 0]
+lengths(islet_markers)
+```
+
+## 8b. Dot plot of islet markers by cluster
+
+Dot colour = scaled mean expression across clusters; dot size = % of samples
+in the cluster with detectable expression. In bulk data most genes are detected in
+nearly every sample, so **read the colour**.
+
+```{r dotplot-markers, fig.width=16, fig.height=5}
+DefaultAssay(obj) <- "RNA"
+dp_markers <- DotPlot(obj, features = islet_markers, group.by = "seurat_clusters") +
+  RotatedAxis() + ggtitle("Pancreatic islet / pancreas markers by sample cluster") +
+  theme(strip.text.x = element_text(angle = 0, size = 8))
+dp_markers
+save_plot(dp_markers, "03_DotPlot_islet_markers_by_cluster", 16, 5)
+```
+
+## 8c. Marker scores per sample (cell-type composition proxy)
+
+`AddModuleScore` gives each sample one score per cell type (mean expression of
+the marker set minus random control genes). This is a quick stand-in for the
+paper's DeconRNASeq deconvolution.
+
+```{r module-scores, fig.width=10, fig.height=5}
+obj <- AddModuleScore(obj, features = islet_markers, name = "ctscore_", assay = "RNA",
+                      seed = params$seed)
+score_cols <- paste0("ctscore_", seq_along(islet_markers))
+names(score_cols) <- names(islet_markers)
+for (ct in names(score_cols)) obj@meta.data[[paste0("score_", make.names(ct))]] <- obj@meta.data[[score_cols[ct]]]
+obj@meta.data[, score_cols] <- NULL
+score_names <- paste0("score_", make.names(names(islet_markers)))
+
+cluster_scores <- obj@meta.data |>
+  group_by(seurat_clusters) |>
+  summarise(across(all_of(score_names), mean), n = n()) |> as.data.frame()
+rownames(cluster_scores) <- paste0("cluster_", cluster_scores$seurat_clusters)
+pheatmap(t(scale(cluster_scores[, score_names])), cluster_cols = FALSE,
+         main = "Cell-type marker score per cluster (z across clusters)",
+         filename = file.path(fig_dir, "04_heatmap_celltype_scores_by_cluster.png"), width = 8, height = 5)
+pheatmap(t(scale(cluster_scores[, score_names])), cluster_cols = FALSE,
+         main = "Cell-type marker score per cluster (z across clusters)")
+```
+
+## 8d. Differentially expressed genes per cluster → Human Protein Atlas
+
+```{r find-markers}
+Idents(obj) <- "seurat_clusters"
+cluster_markers <- FindAllMarkers(obj, assay = "RNA", only.pos = TRUE,
+                                  logfc.threshold = 0.5, min.pct = 0.1, verbose = FALSE)
+top_markers <- cluster_markers |> filter(p_val_adj < 0.05) |>
+  group_by(cluster) |> slice_max(avg_log2FC, n = 10) |> ungroup()
+write.csv(cluster_markers, file.path(tab_dir, "cluster_markers_all.csv"), row.names = FALSE)
+top_markers |> dplyr::select(cluster, gene, avg_log2FC, p_val_adj)
+```
+
+Download the HPA gene table (one file, ~100 MB unzipped, cached after the first run)
+and look up each top cluster marker's **single-cell-type specificity**:
+which cell type it is enriched in according to HPA.
+
+```{r hpa-crossref}
+hpa_zip <- file.path(params$data_dir, "HPA_proteinatlas.tsv.zip")
+hpa_ok <- file.exists(hpa_zip) || tryCatch({
+  download.file("https://www.proteinatlas.org/download/proteinatlas.tsv.zip", hpa_zip, mode = "wb")
+  TRUE
+}, error = function(e) { message("HPA download failed: ", conditionMessage(e)); FALSE })
+
+if (hpa_ok) {
+  hpa <- fread(cmd = paste("unzip -p", shQuote(hpa_zip)), data.table = FALSE)
+  # Column names change slightly between HPA releases, so find them by pattern
+  sc_cols <- grep("single cell type", colnames(hpa), ignore.case = TRUE, value = TRUE)
+  print(sc_cols)
+  hpa_small <- hpa[, c("Gene", sc_cols)]
+  hpa_hits <- top_markers |> left_join(hpa_small, by = c("gene" = "Gene"))
+  write.csv(hpa_hits, file.path(tab_dir, "cluster_top_markers_HPA_crossref.csv"), row.names = FALSE)
+  hpa_hits |> dplyr::select(cluster, gene, avg_log2FC, any_of(sc_cols))
+} else {
+  message("Look the top markers up by hand at https://www.proteinatlas.org/<GENE> (tab 'Single cell type').")
+}
+```
+
+## 8e. Suggested labels
+
+Each cluster gets the cell type whose marker score rises most above the
+cohort-wide average (cluster mean score − mean score of all samples). The raw
+difference is used rather than a z-score: with only 2–3 clusters, z-scores tie.
+
+```{r suggest-labels}
+enrich <- sweep(as.matrix(cluster_scores[, score_names]), 2,
+                colMeans(obj@meta.data[, score_names]), "-")
+round(enrich, 2)
+best <- colnames(enrich)[apply(enrich, 1, which.max)]
+suggested <- setNames(paste0(sub("^score_", "", best), "-rich"),
+                      as.character(cluster_scores$seurat_clusters))
+suggested <- gsub("\\.", "/", suggested)
+data.frame(cluster = names(suggested), n_samples = cluster_scores$n,
+           suggested_label = suggested,
+           top_genes = sapply(names(suggested), function(cl)
+             paste(head(top_markers$gene[top_markers$cluster == cl], 6), collapse = ", ")))
+```
+
+## ✋ CHECKPOINT — answer these before continuing
+
+Look at the **marker dot plot (8b)**, the **score heatmap (8c)** and the
+**HPA table (8d)**, then answer:
+
+1. Which cluster(s) have the highest **INS / IAPP / MAFA**? → *Beta-cell rich*
+2. Which have the highest **GCG / TTR / IRX2**? → *Alpha-cell rich*
+3. Is any cluster high in **PPY** (PP/gamma) or **SST** (delta)?
+4. Is any cluster high in **PRSS1 / CPA1 / CELA3A**? → *Exocrine-contaminated*: think about excluding it, as the paper's restricted cohort does.
+5. Is any cluster high in endothelial, stellate or immune markers? (This matters for the endothelial candidate genes.)
+6. Do the HPA "single cell type" calls for each cluster's top DE genes agree with your answers to 1–5?
+7. Does any cluster consist of one diabetes group only? (Check the cluster × group table in Step 7.) If so, the clustering is partly driven by disease, not by composition.
+
+**Edit `cluster_labels` below to your final answers.** The suggestion is only a starting point.
+
+```{r final-labels}
+cluster_labels <- suggested
+# Example manual override (uncomment and edit):
+# cluster_labels <- c("0" = "Beta-cell rich", "1" = "Beta-cell rich",
+#                     "2" = "Alpha-cell rich", "3" = "Exocrine-contaminated")
+obj$cluster_label <- factor(unname(cluster_labels[as.character(obj$seurat_clusters)]))
+table(obj$cluster_label, obj$group)
+```
+
+### UMAP 2 — clusters labelled with HPA-based annotation
+
+```{r umap2}
+u2 <- DimPlot(obj, reduction = "umap", group.by = "cluster_label", label = TRUE,
+              repel = TRUE, pt.size = 2.5) +
+  ggtitle(paste(gse, "— sample clusters annotated with islet / HPA markers"))
+u2
+save_plot(u2, "05_UMAP_clusters_labelled", 9, 6)
+```
+
+# Step 9 — UMAP of control vs T2D donors
+
+```{r umap3, fig.width=14, fig.height=6}
+obj$ctrl_vs_t2d <- ifelse(obj$group == params$control_label, paste0("Control (", params$control_label, ")"),
+                   ifelse(obj$group == params$case_label, params$case_label, "Other (IGT / T3cD)"))
+cols3 <- setNames(c("#1f77b4", "#d62728", "grey80"),
+                  c(paste0("Control (", params$control_label, ")"), params$case_label, "Other (IGT / T3cD)"))
+u3a <- DimPlot(obj, group.by = "ctrl_vs_t2d", cols = cols3, pt.size = 2.5,
+               order = c(params$case_label, paste0("Control (", params$control_label, ")"))) +
+  ggtitle("Control vs T2D donors")
+u3b <- DimPlot(obj, group.by = "group", pt.size = 2.5) + ggtitle("All glycaemic groups")
+u3 <- u3a | u3b
+u3
+save_plot(u3, "06_UMAP_control_vs_T2D", 14, 6)
+```
+
+# Step 10 — ERG and the candidate genes across clusters
+
+### UMAP 4 — ERG and the candidate genes
+
+```{r umap4, fig.width=14, fig.height=8}
+DefaultAssay(obj) <- "RNA"
+cand_present <- intersect(candidate_genes, rownames(obj))
+if ("ERG" %in% cand_present) {
+  u4_erg <- FeaturePlot(obj, features = "ERG", pt.size = 2.5, order = TRUE) +
+    ggtitle("ERG expression (log normalised counts)")
+  print(u4_erg)
+  save_plot(u4_erg, "07_UMAP_ERG", 7, 6)
+} else message("ERG is not in this dataset")
+u4_all <- FeaturePlot(obj, features = cand_present, pt.size = 1.5, order = TRUE, ncol = 4)
+u4_all
+save_plot(u4_all, "07b_UMAP_candidate_genes", 14, 8)
+```
+
+### Bar graph — candidate genes per cluster
+
+Mean log2(normalised count + 1) ± SEM per cluster; Kruskal–Wallis test across
+clusters for each gene (BH-adjusted over the 8 genes).
+
+```{r bar-clusters, fig.width=13, fig.height=7}
+expr_long <- as.data.frame(t(log2_mat[cand_present, , drop = FALSE])) |>
+  mutate(sample_id = colnames(log2_mat)) |>
+  left_join(data.frame(sample_id = colnames(obj), cluster_label = obj$cluster_label,
+                       group = obj$group), by = "sample_id") |>
+  pivot_longer(all_of(cand_present), names_to = "gene", values_to = "log2expr") |>
+  mutate(gene = factor(gene, levels = cand_present))
+
+kw <- expr_long |> group_by(gene) |>
+  summarise(p_kw = kruskal.test(log2expr ~ cluster_label)$p.value) |>
+  mutate(padj_kw = p.adjust(p_kw, "BH"),
+         label = paste0("KW padj = ", signif(padj_kw, 2)))
+write.csv(kw, file.path(tab_dir, "candidate_genes_across_clusters_kruskal.csv"), row.names = FALSE)
+
+bar_cl <- expr_long |> group_by(gene, cluster_label) |>
+  summarise(mean = mean(log2expr), sem = sd(log2expr) / sqrt(n()), n = n(), .groups = "drop")
+b1 <- ggplot(bar_cl, aes(cluster_label, mean, fill = cluster_label)) +
+  geom_col() + geom_errorbar(aes(ymin = mean - sem, ymax = mean + sem), width = .3) +
+  facet_wrap(~ gene, scales = "free_y", ncol = 4) +
+  geom_text(data = kw, aes(x = -Inf, y = Inf, label = label), inherit.aes = FALSE,
+            hjust = -0.05, vjust = 1.3, size = 3) +
+  labs(x = NULL, y = "log2(normalised count + 1)", fill = "Cluster",
+       title = "Candidate genes across annotated sample clusters (mean ± SEM)") +
+  theme_bw() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+b1
+save_plot(b1, "08_Bar_candidate_genes_by_cluster", 13, 7)
+```
+
+### Dot plot — candidate genes by cluster, split by group
+
+```{r dot-cand, fig.width=10, fig.height=6}
+obj$cluster_x_group <- paste(obj$cluster_label, obj$group, sep = " | ")
+sub_obj <- subset(obj, subset = group %in% c(params$control_label, params$case_label))
+dp_cand <- DotPlot(sub_obj, features = cand_present, group.by = "cluster_x_group") +
+  RotatedAxis() + ggtitle("Candidate genes: cluster × (control / T2D)")
+dp_cand
+save_plot(dp_cand, "09_DotPlot_candidate_genes_cluster_by_group", 10, 6)
+```
+
+# Step 11 — Control vs T2D at donor level (paper's method: limma-voom)
+
+Each sample is already one donor's bulk islet profile, so this **is** the
+donor-level ("pseudobulk") comparison; nothing needs aggregating.
+
+As in the paper:
+
+* all four groups in one linear model, then the **T2D vs ND** contrast;
+* covariates **age, sex, BMI** (age/BMI only if `clinical_file` was supplied);
+* run on the **full cohort** and the **INS-restricted cohort**;
+* DE = |FC| > 1.5 and FDR ≤ 0.05 (FDR over all genes, genome-wide).
+
+```{r de-function}
+run_limma <- function(sample_ids, extra_covars = NULL, label = "full") {
+  m <- obj@meta.data[sample_ids, ]
+  m$group <- droplevels(m$group)
+  cnt <- counts_sym[, sample_ids]
+  cnt <- cnt[rowMeans(cnt) >= params$min_mean_count | rownames(cnt) %in% candidate_genes, ]
+
+  covars <- c("sex", intersect(c("age", "bmi"), colnames(m)), extra_covars)
+  covars <- covars[sapply(covars, function(v) length(unique(na.omit(m[[v]]))) > 1)]
+  m <- m[complete.cases(m[, covars, drop = FALSE]), ]
+  cnt <- cnt[, rownames(m)]
+  f <- as.formula(paste("~ 0 + group", if (length(covars)) paste("+", paste(covars, collapse = " + "))))
+  design <- model.matrix(f, data = m)
+  colnames(design) <- make.names(sub("^group", "", colnames(design)))
+
+  y <- DGEList(cnt) |> calcNormFactors(method = "TMM")
+  v <- voom(y, design)
+  fit <- lmFit(v, design)
+  ctr <- makeContrasts(contrasts = paste(make.names(params$case_label), "-",
+                                         make.names(params$control_label)), levels = design)
+  fit2 <- eBayes(contrasts.fit(fit, ctr))
+  tt <- topTable(fit2, number = Inf, confint = TRUE, sort.by = "P")
+  tt$gene <- rownames(tt)
+  tt$cohort <- label
+  tt$DE <- abs(tt$logFC) > log2(params$fc_cutoff) & tt$adj.P.Val <= params$fdr_cutoff
+  message(label, ": model ", deparse(f), " | n = ", ncol(cnt),
+          " | DE genes = ", sum(tt$DE), " (up ", sum(tt$DE & tt$logFC > 0),
+          ", down ", sum(tt$DE & tt$logFC < 0), ")")
+  tt
+}
+```
+
+```{r de-run}
+all_ids <- colnames(obj)
+ins_ids <- colnames(obj)[obj$ins_subset %in% TRUE]
+
+de_full <- run_limma(all_ids, label = "Full cohort")
+de_ins  <- run_limma(ins_ids, label = "INS-restricted cohort")
+
+# Sensitivity check: adjust for endothelial content (endothelial marker score as covariate)
+de_full_endo <- run_limma(all_ids, extra_covars = "score_Endothelial",
+                          label = "Full cohort + endothelial-score covariate")
+
+write.csv(de_full, file.path(tab_dir, "DE_T2D_vs_ND_full_cohort_all_genes.csv"), row.names = FALSE)
+write.csv(de_ins,  file.path(tab_dir, "DE_T2D_vs_ND_INS_restricted_all_genes.csv"), row.names = FALSE)
+
+de_cand <- bind_rows(de_full, de_ins, de_full_endo) |>
+  filter(gene %in% candidate_genes) |>
+  group_by(cohort) |>
+  mutate(padj_within_list = p.adjust(P.Value, "BH")) |> ungroup() |>
+  mutate(note_name = names(candidate_genes)[match(gene, candidate_genes)],
+         FC = 2^logFC,
+         stars = cut(adj.P.Val, c(-Inf, 0.001, 0.01, 0.05, Inf), c("***", "**", "*", "ns"))) |>
+  dplyr::select(cohort, note_name, gene, logFC, CI.L, CI.R, FC, AveExpr, P.Value,
+                adj.P.Val, padj_within_list, DE, stars)
+write.csv(de_cand, file.path(tab_dir, "DE_T2D_vs_ND_candidate_genes.csv"), row.names = FALSE)
+de_cand
+```
+
+> **Reading the table:** `adj.P.Val` is the genome-wide FDR (what the paper used).
+> `padj_within_list` corrects only across the 8 candidate genes; it is a fair
+> hypothesis-driven test, but say which one you report.
+
+### Bar graph — log2 fold change T2D vs control (candidate genes)
+
+```{r bar-de, fig.width=11, fig.height=5}
+b2 <- ggplot(de_cand, aes(gene, logFC, fill = logFC > 0)) +
+  geom_col() + geom_errorbar(aes(ymin = CI.L, ymax = CI.R), width = .3) +
+  geom_hline(yintercept = c(-1, 1) * log2(params$fc_cutoff), linetype = 2, colour = "grey50") +
+  geom_text(aes(label = stars, y = ifelse(logFC > 0, CI.R, CI.L)),
+            vjust = ifelse(de_cand$logFC > 0, -0.4, 1.3), size = 4) +
+  facet_wrap(~ cohort) +
+  scale_fill_manual(values = c(`TRUE` = "#d62728", `FALSE` = "#1f77b4"), labels = c("Down", "Up"), name = NULL) +
+  labs(x = NULL, y = paste0("log2 FC (", params$case_label, " vs ", params$control_label, ") with 95% CI"),
+       title = "Candidate genes: differential expression, limma-voom (genome-wide FDR stars)") +
+  theme_bw() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+b2
+save_plot(b2, "10_Bar_DE_logFC_candidate_genes", 13, 5)
+```
+
+### Bar graph — donor-level expression, control vs T2D
+
+Each dot is one donor. Bars show mean ± SEM of log2 normalised expression.
+
+```{r bar-donor, fig.width=13, fig.height=7}
+donor_long <- expr_long |>
+  left_join(data.frame(sample_id = colnames(obj), ins_subset = obj$ins_subset), by = "sample_id") |>
+  filter(group %in% c(params$control_label, params$case_label)) |>
+  mutate(group = droplevels(group))
+donor_sum <- donor_long |> group_by(gene, group) |>
+  summarise(mean = mean(log2expr), sem = sd(log2expr) / sqrt(n()), n = n(), .groups = "drop")
+stars_full <- de_cand |> filter(cohort == "Full cohort") |> dplyr::select(gene, stars)
+
+b3 <- ggplot(donor_sum, aes(group, mean, fill = group)) +
+  geom_col(alpha = .7, width = .6) +
+  geom_errorbar(aes(ymin = mean - sem, ymax = mean + sem), width = .2) +
+  geom_jitter(data = donor_long, aes(group, log2expr), inherit.aes = FALSE,
+              width = .15, size = .9, alpha = .6) +
+  geom_text(data = stars_full, aes(x = 1.5, y = Inf, label = stars), inherit.aes = FALSE, vjust = 1.3) +
+  facet_wrap(~ gene, scales = "free_y", ncol = 4) +
+  scale_fill_manual(values = setNames(c("#1f77b4", "#d62728"), c(params$control_label, params$case_label))) +
+  labs(x = NULL, y = "log2(normalised count + 1)",
+       title = "Donor-level expression of candidate genes (each dot = one donor; full cohort)") +
+  theme_bw() + theme(legend.position = "none")
+b3
+save_plot(b3, "11_Bar_donor_level_candidate_genes", 13, 7)
+```
+
+### Dot plot — DE summary
+
+```{r dot-de, fig.width=8, fig.height=5}
+d3 <- ggplot(de_cand, aes(cohort, gene, colour = logFC, size = -log10(adj.P.Val))) +
+  geom_point() +
+  scale_colour_gradient2(low = "#1f77b4", mid = "white", high = "#d62728", midpoint = 0) +
+  labs(x = NULL, y = NULL, size = "-log10 FDR", colour = "log2 FC",
+       title = paste("Candidate genes:", params$case_label, "vs", params$control_label)) +
+  theme_bw() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+d3
+save_plot(d3, "12_DotPlot_DE_summary", 8, 5)
+```
+
+# Step 12 — Save everything
+
+```{r save}
+saveRDS(obj, file.path(params$results_dir, gse, paste0(gse, "_seurat_object.rds")))
+write.csv(obj@meta.data, file.path(tab_dir, "seurat_metadata_final.csv"))
+writeLines(capture.output(sessionInfo()), file.path(params$results_dir, gse, "sessionInfo.txt"))
+list.files(file.path(params$results_dir, gse), recursive = TRUE)
+```
+
+# Appendix — if the next GEO series IS single-cell
+
+Use this instead of Steps 4–11 when the data has thousands of columns that are
+**cells** (10x `matrix.mtx`/`barcodes`/`features` files or an `.h5`). It follows
+the standard Seurat workflow, then makes a **true donor-level pseudobulk**.
+Change `eval=FALSE` to `TRUE` and fill in the file and column names.
+
+```{r sc-appendix, eval=FALSE}
+## Read 10x files (one folder per sample) or a single h5
+# counts <- Read10X(data.dir = "data/GSExxxx/sample1/")        # or Read10X_h5("file.h5")
+sc <- CreateSeuratObject(counts, min.cells = 3, min.features = 200, meta.data = cell_meta)
+
+## Cell QC
+sc[["percent.mt"]] <- PercentageFeatureSet(sc, pattern = "^MT-")
+VlnPlot(sc, c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+sc <- subset(sc, nFeature_RNA > 200 & nFeature_RNA < 6000 & percent.mt < 20)   # tune per dataset
+
+## Normalise, cluster, UMAP
+sc <- NormalizeData(sc) |> FindVariableFeatures(nfeatures = 2000) |> ScaleData() |> RunPCA()
+# If donors are batches: sc <- IntegrateLayers(sc, method = HarmonyIntegration, ...)
+sc <- FindNeighbors(sc, dims = 1:30) |> FindClusters(resolution = 0.5) |> RunUMAP(dims = 1:30)
+DimPlot(sc, label = TRUE)                                              # UMAP 1: unlabelled
+
+## Annotate: same marker panel + HPA cross-reference as Step 8
+DotPlot(sc, features = islet_markers) + RotatedAxis()
+mk <- FindAllMarkers(sc, only.pos = TRUE, logfc.threshold = 0.25)
+# ...look the top genes up in HPA, then:
+# sc$cell_type <- unname(cluster_labels[as.character(sc$seurat_clusters)])
+
+## Candidate genes across cell types
+FeaturePlot(sc, "ERG", order = TRUE)
+VlnPlot(sc, candidate_genes, group.by = "cell_type", stack = TRUE, flip = TRUE)
+
+## TRUE pseudobulk: sum counts per donor x cell type, then DESeq2 (or limma-voom)
+pb <- AggregateExpression(sc, assays = "RNA", return.seurat = FALSE,
+                          group.by = c("donor_id", "cell_type"))$RNA
+pb_meta <- data.frame(id = colnames(pb)) |>
+  tidyr::separate(id, c("donor_id", "cell_type"), sep = "_", remove = FALSE, extra = "merge") |>
+  left_join(distinct(sc@meta.data[, c("donor_id", "group", "sex", "age")]), by = "donor_id")
+# Example: endothelial cells only
+sel <- pb_meta$cell_type == "Endothelial"
+dds_pb <- DESeqDataSetFromMatrix(round(pb[, sel]), pb_meta[sel, ], design = ~ sex + group)
+dds_pb <- DESeq(dds_pb)
+res_pb <- results(dds_pb, contrast = c("group", "T2D", "ND"))
+res_pb[intersect(candidate_genes, rownames(res_pb)), ]
+```
