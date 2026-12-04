@@ -45,3 +45,27 @@ rmarkdown::render("analysis/islet_T2D_pipeline.Rmd",
 
 GSE164416 is bulk RNA-seq: one column = one donor's islets, so clusters are clusters of samples.
 For a single-cell series, use the Appendix chunk (cell QC, clustering and true donor-level pseudobulk).
+
+## GSE38642 (Affymetrix microarray)
+
+`analysis/GSE38642_microarray_pipeline.ipynb` / `.Rmd` run the same steps for **microarray** data (Affymetrix HuGene 1.0 ST, 63 islet donors: 54 ND, 9 T2D).
+The RNA-seq steps are swapped for their microarray equivalents:
+
+- CEL files are normalised with RMA (`oligo`), and array QC uses raw intensities, RLE and NUSE.
+- The expression filter uses a log2 RMA floor instead of read counts.
+- Control vs T2D is tested with limma on log2 values, adjusted for age, sex and BMI (all three are on GEO).
+- The restricted cohort is a "QC-clean" cohort: it drops samples that are array-QC outliers, poorly correlated with the other arrays, sex-mismatched or exocrine-contaminated.
+
+Set `expr_source = "series_matrix"` to use the authors' own RMA values instead of the CEL files.
+
+Extra packages for this notebook (once):
+
+```r
+BiocManager::install(c("oligo", "pd.hugene.1.0.st.v1", "hugene10sttranscriptcluster.db"))
+```
+
+## Converting `.Rmd` to `.ipynb`
+
+```bash
+python3 tools/rmd2ipynb.py analysis/<file>.Rmd analysis/<file>.ipynb
+```

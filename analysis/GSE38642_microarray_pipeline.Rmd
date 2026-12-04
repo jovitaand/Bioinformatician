@@ -1,0 +1,761 @@
+---
+title: "Islet microarray: control vs T2D — QC, Seurat object, annotation, candidate-gene analysis"
+subtitle: "Template run on GSE38642 (Taneera et al., Cell Metab 2012) — Affymetrix HuGene 1.0 ST"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+params:
+  # ---- Change these to re-use the notebook for another Affymetrix GEO series ----
+  gse: "GSE38642"
+  expr_source: "CEL"                  # "CEL" = re-run RMA from the raw CEL files (recommended); "series_matrix" = use the authors' RMA values
+  data_dir: "data"                    # downloads go to data/<GSE>/
+  results_dir: "results"              # figures + tables go to results/<GSE>/
+  metadata_file: ""                   # optional CSV that replaces the GEO series-matrix metadata
+  expression_file: ""                 # optional CSV (probe ID column + one column per GSM) that replaces the GEO expression values
+  annotation_file: ""                 # optional CSV with columns ID and gene_assignment (or SYMBOL) for the probes
+  sample_id_regex: "GSM[0-9]+"        # pattern shared by CEL file names and GEO accessions
+  status_column: "status"             # metadata column holding the disease status
+  control_pattern: "non-diabetic"     # values matching this (case-insensitive) = control
+  control_label: "ND"
+  case_label: "T2D"
+  covariates: !r c("age", "sex", "bmi")   # paper: adjust for age, sex and BMI
+  min_log2_expr: 4                    # expression filter: a gene must exceed this log2 value in at least as many arrays as the smallest group has
+  fc_cutoff: 1.5                      # paper: FC > 1.5 ...
+  fdr_cutoff: 0.05                    # ... and FDR <= 0.05
+  n_pcs: 10
+  cluster_resolution: 0.8
+  seed: 42
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 6, dpi = 120)
+```
+
+# Read this first: what kind of data this is
+
+GSE38642 is **bulk microarray** data: one Affymetrix **Human Gene 1.0 ST** array
+per donor, hybridised with RNA from that donor's isolated islets
+(63 cadaver donors: 54 non-diabetic, 9 T2D; Nordic Islet Transplantation Programme).
+There are **no single cells** and **no read counts**: values are fluorescence
+intensities.
+
+So the Wigger et al. 2021 RNA-seq steps are swapped for their microarray
+equivalents:
+
+| Wigger 2021 (RNA-seq) | This notebook (microarray) |
+|---|---|
+| raw read counts | raw probe intensities in the CEL files |
+| library QC (detected genes, gene-body coverage) | array QC: raw intensity distributions, RLE, NUSE, sample correlation |
+| DESeq2 size factors + VST | **RMA**: background correction, quantile normalisation, log2 summarisation (the authors also used RMA) |
+| remove genes with < 5 mean raw reads | remove genes below a log2 RMA expression floor |
+| limma-voom, covariates age + sex + BMI | **limma** on log2 RMA values, same covariates (all on GEO here) |
+| INS-filtered restricted cohort | **QC-clean cohort**: drops sex-mismatched, array-QC-outlier and exocrine-contaminated samples |
+| DE: FC > 1.5 and FDR ≤ 0.05 | same thresholds |
+
+As for GSE164416: the Seurat object's columns are **donor samples**, clusters
+are clusters of samples, and each sample already is a donor-level profile, so
+no pseudobulk aggregation is needed.
+
+Candidate genes, as HGNC symbols: ERG, PECAM1 (CD31), CDH5 (VE-cadherin),
+NOS3 (eNOS), VCAM1, ICAM1, HIF1A (HIF-1α), ANGPT2.
+
+**Power warning:** with only 9 T2D donors, small effects will not reach
+significance. Report effect sizes with confidence intervals, not just stars.
+
+# Step 1 — Load libraries
+
+Run the install block **once** (it is set to `eval=FALSE`).
+
+```{r install, eval=FALSE}
+install.packages(c("Seurat", "ggplot2", "dplyr", "tidyr", "patchwork",
+                   "pheatmap", "ggrepel", "data.table", "uwot"))
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+BiocManager::install(c("GEOquery", "oligo", "pd.hugene.1.0.st.v1",   # CEL reading + RMA for HuGene 1.0 ST
+                       "hugene10sttranscriptcluster.db",              # probe -> gene symbol (fallback)
+                       "limma", "AnnotationDbi"))
+```
+
+```{r libraries}
+suppressPackageStartupMessages({
+  library(GEOquery)     # download GEO files + sample metadata
+  library(Biobase)      # ExpressionSet: exprs(), pData(), fData()
+  library(data.table)
+  library(limma)        # differential expression (as in the paper)
+  library(Seurat)       # object, PCA, clustering, UMAP, DotPlot
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(patchwork)
+  library(pheatmap)
+  library(ggrepel)
+})
+
+set.seed(params$seed)
+gse <- params$gse
+data_dir <- file.path(params$data_dir, gse)
+fig_dir  <- file.path(params$results_dir, gse, "figures")
+tab_dir  <- file.path(params$results_dir, gse, "tables")
+for (d in c(data_dir, fig_dir, tab_dir)) dir.create(d, recursive = TRUE, showWarnings = FALSE)
+
+save_plot <- function(p, name, w = 8, h = 6) {
+  ggsave(file.path(fig_dir, paste0(name, ".png")), p, width = w, height = h, dpi = 300)
+  ggsave(file.path(fig_dir, paste0(name, ".pdf")), p, width = w, height = h)
+  invisible(p)
+}
+
+candidate_genes <- c("ERG" = "ERG", "CD31" = "PECAM1", "VE-cadherin" = "CDH5",
+                     "eNOS" = "NOS3", "VCAM1" = "VCAM1", "ICAM1" = "ICAM1",
+                     "HIF-1a" = "HIF1A", "ANGPT2" = "ANGPT2")
+```
+
+# Step 2 — Download the data from GEO
+
+From <https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE38642>:
+
+1. **Series matrix** (`getGEO`): sample metadata (sex, age, BMI, HbA1c, status),
+   the authors' RMA values, and the platform annotation **GPL6244**
+   (probe ID → gene, in the `gene_assignment` column).
+2. **Supplementary file** `GSE38642_RAW.tar` (249 MB): one `.CEL` file per
+   array, the raw intensities. Only needed for `expr_source = "CEL"`.
+
+> If a download fails, fetch the file by hand from the GEO page and put it in
+> `data/GSE38642/`; the code finds it there.
+
+```{r download-series-matrix}
+geo <- NULL
+if (!nzchar(params$metadata_file) || !nzchar(params$expression_file) || !nzchar(params$annotation_file)) {
+  geo <- getGEO(gse, GSEMatrix = TRUE, destdir = data_dir, getGPL = TRUE)
+  if (length(geo) > 1) message("More than one platform: using the first. Check names(geo).")
+  geo <- geo[[1]]
+  geo
+}
+
+meta_raw <- if (nzchar(params$metadata_file)) {
+  read.csv(params$metadata_file, check.names = FALSE, stringsAsFactors = FALSE)
+} else pData(geo)
+
+probe_annot <- if (nzchar(params$annotation_file)) {
+  read.csv(params$annotation_file, check.names = FALSE, stringsAsFactors = FALSE)
+} else fData(geo)
+dim(meta_raw); dim(probe_annot)
+```
+
+```{r download-cel}
+if (params$expr_source == "CEL") {
+  cel_dir <- file.path(data_dir, "CEL")
+  if (length(list.files(cel_dir, pattern = "\\.CEL(\\.gz)?$", ignore.case = TRUE)) == 0) {
+    tar_path <- list.files(data_dir, pattern = "_RAW\\.tar$", recursive = TRUE, full.names = TRUE)
+    if (length(tar_path) == 0) {
+      getGEOSuppFiles(gse, baseDir = params$data_dir, filter_regex = "RAW\\.tar")
+      tar_path <- list.files(data_dir, pattern = "_RAW\\.tar$", recursive = TRUE, full.names = TRUE)
+    }
+    dir.create(cel_dir, showWarnings = FALSE)
+    untar(tar_path[1], exdir = cel_dir)
+  }
+  cel_files <- list.files(cel_dir, pattern = "\\.CEL(\\.gz)?$", ignore.case = TRUE, full.names = TRUE)
+  cat("CEL files:", length(cel_files), "\n"); head(basename(cel_files))
+}
+```
+
+# Step 3 — Explore the data (EDA)
+
+## 3a. Metadata: which columns are there?
+
+```{r meta-columns}
+colnames(meta_raw)
+```
+
+```{r meta-clean}
+ch1_cols <- grep(":ch1$", colnames(meta_raw), value = TRUE)
+keep <- intersect(c("title", "geo_accession", "source_name_ch1", ch1_cols), colnames(meta_raw))
+meta <- meta_raw[, keep, drop = FALSE]
+colnames(meta) <- colnames(meta) |> sub(":ch1$", "", x = _) |> tolower() |>
+  gsub("[^a-z0-9]+", "_", x = _) |> gsub("^_|_$", "", x = _)
+str(meta)
+sapply(meta, function(x) length(unique(x)))   # few values = categorical
+```
+
+## 3b. Tidy the types and define the groups
+
+```{r meta-types}
+num_cols <- intersect(c("age", "bmi", "hba1c"), colnames(meta))
+for (v in num_cols) meta[[v]] <- suppressWarnings(as.numeric(meta[[v]]))
+if ("sex" %in% colnames(meta)) meta$sex <- factor(toupper(substr(trimws(meta$sex), 1, 1)))
+
+table(meta[[params$status_column]], useNA = "ifany")
+meta$group <- factor(ifelse(grepl(params$control_pattern, meta[[params$status_column]], ignore.case = TRUE),
+                            params$control_label, params$case_label),
+                     levels = c(params$control_label, params$case_label))
+table(original = meta[[params$status_column]], group = meta$group)   # check the recoding!
+meta$sample_id <- meta$geo_accession
+rownames(meta) <- meta$sample_id
+```
+
+## 3c. Donor characteristics by group
+
+```{r donor-table}
+meta |> group_by(group) |>
+  summarise(n = n(),
+            female = sum(sex == "F", na.rm = TRUE),
+            across(any_of(c("age", "bmi", "hba1c")),
+                   list(mean = ~ round(mean(.x, na.rm = TRUE), 1),
+                        sd = ~ round(sd(.x, na.rm = TRUE), 1),
+                        missing = ~ sum(is.na(.x)))))
+```
+
+```{r donor-plots, fig.width=11, fig.height=4}
+dl <- meta |> dplyr::select(group, any_of(c("age", "bmi", "hba1c"))) |>
+  pivot_longer(-group, names_to = "variable", values_to = "value")
+p_don <- ggplot(dl, aes(group, value, fill = group)) + geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = .2, size = 1) + facet_wrap(~ variable, scales = "free_y") +
+  theme_bw() + theme(legend.position = "none") + labs(x = NULL, title = "Donor characteristics")
+p_don
+save_plot(p_don, "00a_donor_characteristics", 11, 4)
+
+# Donors labelled non-diabetic but with HbA1c >= 6.5 % (ADA diabetes threshold)
+if ("hba1c" %in% colnames(meta))
+  table(group = meta$group, `HbA1c >= 6.5` = meta$hba1c >= 6.5, useNA = "ifany")
+```
+
+> **Question for you:** non-diabetic donors with HbA1c ≥ 6.5 % may have
+> undiagnosed diabetes. Keep them as controls (the GEO label), or exclude them?
+> Set this in Step 4f.
+
+# Step 4 — Array QC and normalisation
+
+## 4a. Raw-intensity QC (CEL path only)
+
+* **Raw intensity boxplots:** arrays should look similar before normalisation.
+* **RLE** (relative log expression): each array's box should centre on 0.
+* **NUSE** (normalised unscaled standard error): each array's median should be ≈ 1.
+  Arrays with |median RLE| > 0.1 or median NUSE > 1.05 are flagged.
+
+```{r cel-qc, fig.width=12, fig.height=8}
+array_qc <- data.frame(sample_id = meta$sample_id, rle_median = NA_real_, nuse_median = NA_real_)
+if (params$expr_source == "CEL") {
+  suppressPackageStartupMessages(library(oligo))
+  raw <- read.celfiles(cel_files)          # needs pd.hugene.1.0.st.v1 (installed automatically if missing)
+  sampleNames(raw) <- regmatches(basename(cel_files), regexpr(params$sample_id_regex, basename(cel_files)))
+
+  raw_long <- data.frame(log2(exprs(raw)[sample(nrow(raw), 2e5), ]), check.names = FALSE) |>
+    pivot_longer(everything(), names_to = "sample_id", values_to = "log2_intensity")
+  p_raw <- ggplot(raw_long, aes(sample_id, log2_intensity)) + geom_boxplot(outlier.shape = NA) +
+    theme_bw() + theme(axis.text.x = element_text(angle = 90, size = 5)) + labs(title = "Raw intensities")
+
+  plm <- fitProbeLevelModel(raw, target = "core")
+  rle_stats  <- RLE(plm, type = "stats")
+  nuse_stats <- NUSE(plm, type = "stats")
+  array_qc$rle_median  <- rle_stats["median", array_qc$sample_id]
+  array_qc$nuse_median <- nuse_stats["median", array_qc$sample_id]
+
+  p_rle  <- ggplot(array_qc, aes(reorder(sample_id, rle_median), rle_median)) + geom_point() +
+    geom_hline(yintercept = c(-.1, .1), linetype = 2, colour = "red") + theme_bw() +
+    theme(axis.text.x = element_text(angle = 90, size = 5)) + labs(x = NULL, title = "RLE median")
+  p_nuse <- ggplot(array_qc, aes(reorder(sample_id, nuse_median), nuse_median)) + geom_point() +
+    geom_hline(yintercept = 1.05, linetype = 2, colour = "red") + theme_bw() +
+    theme(axis.text.x = element_text(angle = 90, size = 5)) + labs(x = NULL, title = "NUSE median")
+  p_celqc <- p_raw / (p_rle | p_nuse)
+  print(p_celqc)
+  save_plot(p_celqc, "00b_array_QC_raw_RLE_NUSE", 12, 8)
+}
+array_qc$array_outlier <- (abs(array_qc$rle_median) > 0.1 | array_qc$nuse_median > 1.05) %in% TRUE
+table(array_qc$array_outlier)
+```
+
+## 4b. RMA normalisation
+
+`rma(target = "core")`: background correction, quantile normalisation and
+summarisation to **transcript clusters** (≈ one per gene), on a log2 scale. The
+GEO values are the same method run in Affymetrix Expression Console.
+
+```{r rma}
+if (params$expr_source == "CEL") {
+  eset <- oligo::rma(raw, target = "core")
+  expr_probe <- exprs(eset)
+} else if (nzchar(params$expression_file)) {
+  ef <- fread(params$expression_file, data.table = FALSE)
+  expr_probe <- as.matrix(ef[, -1]); rownames(expr_probe) <- as.character(ef[[1]])
+} else {
+  expr_probe <- exprs(geo)          # authors' log2 RMA values
+}
+colnames(expr_probe) <- vapply(colnames(expr_probe), function(x) {
+  m <- regmatches(x, regexpr(params$sample_id_regex, x)); if (length(m)) m else x }, character(1))
+cat("Probes:", nrow(expr_probe), " Arrays:", ncol(expr_probe), "\n")
+summary(as.vector(expr_probe))       # log2 scale: roughly 2-14
+```
+
+## 4c. Match arrays to metadata
+
+```{r match}
+cat("Arrays without metadata:", setdiff(colnames(expr_probe), meta$sample_id), "\n")
+cat("Metadata without array:", setdiff(meta$sample_id, colnames(expr_probe)), "\n")
+common <- intersect(meta$sample_id, colnames(expr_probe))
+expr_probe <- expr_probe[, common]
+meta <- meta[common, ]
+stopifnot(identical(colnames(expr_probe), rownames(meta)))
+length(common)
+```
+
+## 4d. Probe → gene symbol
+
+GPL6244's `gene_assignment` column looks like
+`NM_001005484 // OR4F5 // olfactory receptor ... // 1p36.33 // 79501 /// ...`.
+The gene symbol is the 2nd field of the first entry. Control and unannotated
+probes have `---` and are dropped. Where several probes map to one gene, the
+one with the highest mean expression is kept.
+
+```{r annotate}
+colnames(probe_annot)
+probe_annot$ID <- as.character(probe_annot$ID)
+if ("gene_assignment" %in% colnames(probe_annot)) {
+  probe_annot$SYMBOL <- trimws(vapply(strsplit(probe_annot$gene_assignment, " // "),
+                                      function(x) if (length(x) >= 2) x[2] else NA_character_, character(1)))
+} else if (!"SYMBOL" %in% colnames(probe_annot)) {
+  # Fallback: Bioconductor annotation package for HuGene 1.0 ST transcript clusters
+  library(hugene10sttranscriptcluster.db)
+  probe_annot$SYMBOL <- AnnotationDbi::mapIds(hugene10sttranscriptcluster.db, probe_annot$ID,
+                                              "SYMBOL", "PROBEID", multiVals = "first")
+}
+probe_annot$SYMBOL[probe_annot$SYMBOL %in% c("", "---")] <- NA
+
+sym <- probe_annot$SYMBOL[match(rownames(expr_probe), probe_annot$ID)]
+cat("Probes with a gene symbol:", sum(!is.na(sym)), "of", length(sym), "\n")
+
+gene_tbl <- data.frame(probe = rownames(expr_probe), symbol = sym, mean = rowMeans(expr_probe)) |>
+  filter(!is.na(symbol)) |> group_by(symbol) |> slice_max(mean, n = 1, with_ties = FALSE) |> ungroup()
+expr_gene <- expr_probe[gene_tbl$probe, ]
+rownames(expr_gene) <- gene_tbl$symbol
+dim(expr_gene)
+data.frame(note_name = names(candidate_genes), symbol = candidate_genes,
+           present = candidate_genes %in% rownames(expr_gene))
+```
+
+## 4e. Sample-level QC after normalisation
+
+* **Density curves**: should overlap after RMA.
+* **Sample correlation heatmap**: an array with low correlation to all others is suspect.
+* **Sex check**: annotated sex vs XIST / chrY gene expression; a mismatch suggests a sample mix-up.
+* **Islet content**: INS, GCG vs PRSS1 (exocrine contamination; islet purity varies between preparations).
+
+```{r post-qc, fig.width=12, fig.height=9}
+dens <- as.data.frame(expr_gene) |> pivot_longer(everything(), names_to = "sample_id", values_to = "log2") |>
+  left_join(meta[, c("sample_id", "group")], by = "sample_id")
+p_d <- ggplot(dens, aes(log2, group = sample_id, colour = group)) + geom_density(linewidth = .2) +
+  theme_bw() + labs(title = "RMA expression per array", x = "log2 expression")
+
+cor_mat <- cor(expr_gene)
+meta$mean_cor <- (colSums(cor_mat) - 1) / (ncol(cor_mat) - 1)
+meta$low_cor  <- meta$mean_cor < median(meta$mean_cor) - 3 * mad(meta$mean_cor)
+
+y_genes <- intersect(c("RPS4Y1", "DDX3Y", "KDM5D", "UTY", "EIF1AY"), rownames(expr_gene))
+meta$XIST   <- expr_gene["XIST", ]
+meta$chrY   <- colMeans(expr_gene[y_genes, , drop = FALSE])
+meta$sex_expr <- factor(ifelse(meta$chrY > meta$XIST, "M", "F"))
+meta$sex_mismatch <- if ("sex" %in% colnames(meta)) (meta$sex != meta$sex_expr) %in% TRUE else FALSE
+p_s <- ggplot(meta, aes(XIST, chrY, colour = sex, shape = sex_mismatch)) + geom_point(size = 2) +
+  geom_abline(linetype = 2) + theme_bw() + labs(title = "Sex check", colour = "Annotated sex", shape = "Mismatch")
+
+for (g in intersect(c("INS", "GCG", "SST", "PRSS1", "CPA1"), rownames(expr_gene))) meta[[paste0("expr_", g)]] <- expr_gene[g, ]
+meta$exocrine_outlier <- meta$expr_PRSS1 > median(meta$expr_PRSS1) + 3 * mad(meta$expr_PRSS1)
+p_e <- ggplot(meta, aes(expr_INS, expr_PRSS1, colour = group, shape = exocrine_outlier)) + geom_point(size = 2) +
+  theme_bw() + labs(x = "INS (log2)", y = "PRSS1 (log2, exocrine)", title = "Islet vs exocrine signal")
+p_c <- ggplot(meta, aes(reorder(sample_id, mean_cor), mean_cor, colour = low_cor)) + geom_point() +
+  theme_bw() + theme(axis.text.x = element_blank()) + labs(x = "arrays", title = "Mean correlation to other arrays")
+
+qc_fig <- (p_d | p_c) / (p_s | p_e)
+qc_fig
+save_plot(qc_fig, "00c_post_RMA_QC", 12, 9)
+pheatmap(cor_mat, annotation_col = meta[, "group", drop = FALSE], show_rownames = FALSE,
+         show_colnames = FALSE, main = "Array-array correlation",
+         filename = file.path(fig_dir, "00d_correlation_heatmap.png"), width = 8, height = 7)
+```
+
+## 4f. QC-clean cohort (stand-in for the paper's restricted cohort)
+
+```{r qc-cohort}
+meta <- left_join(meta, array_qc[, c("sample_id", "rle_median", "nuse_median", "array_outlier")],
+                  by = "sample_id")
+rownames(meta) <- meta$sample_id
+meta$qc_pass <- !(meta$array_outlier | meta$low_cor | meta$sex_mismatch | meta$exocrine_outlier)
+
+# Optional (see the question in 3c): also exclude "non-diabetic" donors with HbA1c >= 6.5
+exclude_high_hba1c_controls <- FALSE
+if (exclude_high_hba1c_controls && "hba1c" %in% colnames(meta))
+  meta$qc_pass <- meta$qc_pass & !(meta$group == params$control_label & meta$hba1c >= 6.5) %in% TRUE
+
+meta |> filter(!qc_pass) |>
+  dplyr::select(sample_id, group, array_outlier, low_cor, sex_mismatch, exocrine_outlier)
+table(group = meta$group, qc_pass = meta$qc_pass)
+write.csv(meta, file.path(tab_dir, "sample_metadata_with_QC.csv"), row.names = FALSE)
+```
+
+## 4g. Expression filter
+
+The microarray version of "remove genes with < 5 mean raw reads": keep genes
+whose log2 expression is above `min_log2_expr` in at least as many arrays as
+the smallest group has. Check the histogram: the threshold should sit just
+right of the background peak.
+
+```{r gene-filter}
+min_n <- min(table(meta$group))
+hist(apply(expr_gene, 1, median), breaks = 100, col = "grey",
+     main = "Median log2 expression per gene", xlab = "log2 RMA")
+abline(v = params$min_log2_expr, col = "red", lwd = 2)
+passes <- rowSums(expr_gene > params$min_log2_expr) >= min_n
+low_cand <- intersect(candidate_genes, rownames(expr_gene)[!passes])
+if (length(low_cand)) warning("Candidate genes below the expression filter (kept anyway): ",
+                              paste(low_cand, collapse = ", "))
+keep_genes <- passes | rownames(expr_gene) %in% candidate_genes
+expr_f <- expr_gene[keep_genes, ]
+cat("Genes kept:", nrow(expr_f), "of", nrow(expr_gene), "\n")
+```
+
+# Step 5 — Build the Seurat object
+
+There are no counts, so the object holds only normalised values:
+
+* `data` layer = RMA values converted to **natural log** (`log2 × ln 2`), the
+  scale Seurat's `DotPlot` / `FeaturePlot` / `FindMarkers` expect;
+* `meta.data` = **every donor** with GEO fields, QC flags and covariates.
+
+```{r seurat-object}
+obj <- CreateSeuratObject(CreateAssay5Object(data = as(expr_f * log(2), "dgCMatrix")),
+                          project = gse, meta.data = meta)
+obj
+head(obj@meta.data)
+```
+
+# Step 6 — Dimensionality reduction, clustering, UMAP
+
+```{r pca}
+rv <- apply(expr_f, 1, var)
+VariableFeatures(obj) <- names(sort(rv, decreasing = TRUE))[1:min(2000, nrow(expr_f))]
+obj <- ScaleData(obj, features = VariableFeatures(obj), verbose = FALSE)
+n_pcs_max <- min(30, ncol(obj) - 1)
+obj <- RunPCA(obj, npcs = n_pcs_max, verbose = FALSE)
+ElbowPlot(obj, ndims = n_pcs_max) + ggtitle("Choose n_pcs where the curve flattens")
+```
+
+```{r cluster-umap}
+dims <- 1:min(params$n_pcs, n_pcs_max)
+obj <- FindNeighbors(obj, dims = dims, k.param = min(10, ncol(obj) - 1), verbose = FALSE)
+obj <- FindClusters(obj, resolution = params$cluster_resolution, random.seed = params$seed, verbose = FALSE)
+obj <- RunUMAP(obj, dims = dims, n.neighbors = min(15, ncol(obj) - 1), seed.use = params$seed, verbose = FALSE)
+table(cluster = obj$seurat_clusters, group = obj$group)
+```
+
+### UMAP 1 — unlabelled clusters
+
+```{r umap1}
+u1 <- DimPlot(obj, group.by = "seurat_clusters", label = TRUE, pt.size = 3, label.size = 6) +
+  ggtitle(paste(gse, "— sample clusters (unlabelled)"))
+u1
+save_plot(u1, "02_UMAP_clusters_unlabelled")
+```
+
+# Step 7 — Annotate clusters (marker dot plot + Human Protein Atlas)
+
+```{r marker-panel}
+islet_markers <- list(
+  Beta        = c("INS", "IAPP", "MAFA", "NPTX2", "DLK1", "ADCYAP1"),
+  Alpha       = c("GCG", "TTR", "IRX2", "ARX", "TM4SF4", "LOXL4"),
+  Delta       = c("SST", "HHEX", "LEPR", "RBP4"),
+  `PP/Gamma`  = c("PPY", "SERTM1", "CARTPT", "ETV1"),
+  Epsilon     = c("GHRL"),
+  Acinar      = c("PRSS1", "CPA1", "CELA3A", "CTRB2", "PNLIP", "REG1A"),
+  Ductal      = c("KRT19", "CFTR", "SOX9", "MMP7", "SPP1"),
+  Endothelial = c("PLVAP", "FLT1", "KDR", "ESM1", "PECAM1", "CDH5"),
+  Stellate    = c("PDGFRB", "COL1A1", "SPARC", "RGS5"),
+  Immune      = c("PTPRC", "CD68", "C1QB")
+)
+islet_markers <- lapply(islet_markers, intersect, rownames(obj))
+islet_markers <- islet_markers[lengths(islet_markers) > 0]
+lengths(islet_markers)
+```
+
+### Dot plot of islet markers by cluster
+
+Every gene has a signal on every array, so dot sizes are all ~100 %: **read the colour**.
+
+```{r dotplot-markers, fig.width=16, fig.height=5}
+dp_markers <- DotPlot(obj, features = islet_markers, group.by = "seurat_clusters") +
+  RotatedAxis() + ggtitle("Pancreatic islet / pancreas markers by sample cluster") +
+  theme(strip.text.x = element_text(angle = 0, size = 8))
+dp_markers
+save_plot(dp_markers, "03_DotPlot_islet_markers_by_cluster", 16, 5)
+```
+
+### Marker scores per sample
+
+```{r module-scores, fig.width=10, fig.height=5}
+obj <- AddModuleScore(obj, features = islet_markers, name = "ctscore_", seed = params$seed)
+score_cols <- setNames(paste0("ctscore_", seq_along(islet_markers)), names(islet_markers))
+for (ct in names(score_cols)) obj@meta.data[[paste0("score_", make.names(ct))]] <- obj@meta.data[[score_cols[ct]]]
+obj@meta.data[, score_cols] <- NULL
+score_names <- paste0("score_", make.names(names(islet_markers)))
+
+cluster_scores <- obj@meta.data |> group_by(seurat_clusters) |>
+  summarise(across(all_of(score_names), mean), n = n()) |> as.data.frame()
+rownames(cluster_scores) <- paste0("cluster_", cluster_scores$seurat_clusters)
+pheatmap(t(scale(cluster_scores[, score_names])), cluster_cols = FALSE,
+         main = "Cell-type marker score per cluster (z across clusters)")
+pheatmap(t(scale(cluster_scores[, score_names])), cluster_cols = FALSE,
+         main = "Cell-type marker score per cluster (z across clusters)",
+         filename = file.path(fig_dir, "04_heatmap_celltype_scores_by_cluster.png"), width = 8, height = 5)
+```
+
+### Top genes per cluster → Human Protein Atlas
+
+```{r find-markers}
+Idents(obj) <- "seurat_clusters"
+cluster_markers <- FindAllMarkers(obj, only.pos = TRUE, logfc.threshold = 0.25,
+                                  min.pct = 0, verbose = FALSE)
+top_markers <- cluster_markers |> filter(p_val_adj < 0.05) |>
+  group_by(cluster) |> slice_max(avg_log2FC, n = 10) |> ungroup()
+write.csv(cluster_markers, file.path(tab_dir, "cluster_markers_all.csv"), row.names = FALSE)
+top_markers |> dplyr::select(cluster, gene, avg_log2FC, p_val_adj)
+```
+
+```{r hpa-crossref}
+hpa_zip <- file.path(params$data_dir, "HPA_proteinatlas.tsv.zip")
+hpa_ok <- file.exists(hpa_zip) || tryCatch({
+  download.file("https://www.proteinatlas.org/download/proteinatlas.tsv.zip", hpa_zip, mode = "wb"); TRUE
+}, error = function(e) { message("HPA download failed: ", conditionMessage(e)); FALSE })
+if (hpa_ok) {
+  hpa <- fread(cmd = paste("unzip -p", shQuote(hpa_zip)), data.table = FALSE)
+  sc_cols <- grep("single cell type", colnames(hpa), ignore.case = TRUE, value = TRUE)
+  hpa_hits <- top_markers |> left_join(hpa[, c("Gene", sc_cols)], by = c("gene" = "Gene"))
+  write.csv(hpa_hits, file.path(tab_dir, "cluster_top_markers_HPA_crossref.csv"), row.names = FALSE)
+  hpa_hits |> dplyr::select(cluster, gene, avg_log2FC, any_of(sc_cols))
+} else {
+  message("Look the top markers up by hand at https://www.proteinatlas.org/<GENE> (tab 'Single cell type').")
+}
+```
+
+### Suggested labels
+
+```{r suggest-labels}
+enrich <- sweep(as.matrix(cluster_scores[, score_names]), 2,
+                colMeans(obj@meta.data[, score_names]), "-")
+round(enrich, 2)
+best <- colnames(enrich)[apply(enrich, 1, which.max)]
+suggested <- setNames(gsub("\\.", "/", paste0(sub("^score_", "", best), "-rich")),
+                      as.character(cluster_scores$seurat_clusters))
+data.frame(cluster = names(suggested), n_samples = cluster_scores$n, suggested_label = suggested,
+           top_genes = sapply(names(suggested), function(cl)
+             paste(head(top_markers$gene[top_markers$cluster == cl], 6), collapse = ", ")))
+```
+
+## ✋ CHECKPOINT — answer these before continuing
+
+1. Which cluster(s) have the highest **INS / IAPP / MAFA**? → *Beta-cell rich*
+2. Which have the highest **GCG / TTR / IRX2**? → *Alpha-cell rich*
+3. Is any cluster high in **PRSS1 / CPA1 / CELA3A**? → *Exocrine-rich (lower islet purity)*
+4. Is any cluster high in endothelial, stellate or immune markers? Cultured
+   islets (1–9 days here) lose endothelial cells over time, which matters for your candidate genes.
+5. Do the HPA "single cell type" calls for each cluster's top genes agree?
+6. Does any cluster consist of one group only (cluster × group table, Step 6)?
+7. Are the QC-failed samples (Step 4f) all in one cluster?
+
+**Edit `cluster_labels` to your final answers.**
+
+```{r final-labels}
+cluster_labels <- suggested
+# cluster_labels <- c("0" = "Beta-cell rich", "1" = "Exocrine-rich", "2" = "Alpha-cell rich")
+obj$cluster_label <- factor(unname(cluster_labels[as.character(obj$seurat_clusters)]))
+table(obj$cluster_label, obj$group)
+```
+
+### UMAP 2 — clusters labelled with HPA-based annotation
+
+```{r umap2}
+u2 <- DimPlot(obj, group.by = "cluster_label", label = TRUE, repel = TRUE, pt.size = 3) +
+  ggtitle(paste(gse, "— sample clusters annotated with islet / HPA markers"))
+u2
+save_plot(u2, "05_UMAP_clusters_labelled", 9, 6)
+```
+
+# Step 8 — UMAP of control vs T2D donors
+
+```{r umap3, fig.width=14, fig.height=6}
+cols3 <- setNames(c("#1f77b4", "#d62728"), c(params$control_label, params$case_label))
+u3a <- DimPlot(obj, group.by = "group", cols = cols3, pt.size = 3, order = params$case_label) +
+  ggtitle("Control vs T2D donors")
+u3b <- if ("hba1c" %in% colnames(obj@meta.data)) {
+  FeaturePlot(obj, "hba1c", pt.size = 3) + ggtitle("HbA1c (%)")
+} else DimPlot(obj, group.by = "qc_pass", pt.size = 3) + ggtitle("QC pass")
+u3 <- u3a | u3b
+u3
+save_plot(u3, "06_UMAP_control_vs_T2D", 14, 6)
+```
+
+# Step 9 — ERG and the candidate genes across clusters
+
+### UMAP 4 — ERG and the candidate genes
+
+```{r umap4, fig.width=14, fig.height=8}
+cand_present <- intersect(candidate_genes, rownames(obj))
+if ("ERG" %in% cand_present) {
+  u4_erg <- FeaturePlot(obj, features = "ERG", pt.size = 3, order = TRUE) +
+    ggtitle("ERG expression (natural-log RMA)")
+  print(u4_erg)
+  save_plot(u4_erg, "07_UMAP_ERG", 7, 6)
+} else message("ERG is not in this dataset")
+u4_all <- FeaturePlot(obj, features = cand_present, pt.size = 1.8, order = TRUE, ncol = 4)
+u4_all
+save_plot(u4_all, "07b_UMAP_candidate_genes", 14, 8)
+```
+
+### Bar graph — candidate genes per cluster
+
+```{r bar-clusters, fig.width=13, fig.height=7}
+expr_long <- as.data.frame(t(expr_f[cand_present, , drop = FALSE])) |>
+  mutate(sample_id = colnames(expr_f)) |>
+  left_join(data.frame(sample_id = colnames(obj), cluster_label = obj$cluster_label,
+                       group = obj$group, qc_pass = obj$qc_pass), by = "sample_id") |>
+  pivot_longer(all_of(cand_present), names_to = "gene", values_to = "log2expr") |>
+  mutate(gene = factor(gene, levels = cand_present))
+
+kw <- expr_long |> group_by(gene) |>
+  summarise(p_kw = if (n_distinct(cluster_label) > 1) kruskal.test(log2expr ~ cluster_label)$p.value else NA_real_) |>
+  mutate(padj_kw = p.adjust(p_kw, "BH"), label = paste0("KW padj = ", signif(padj_kw, 2)))
+write.csv(kw, file.path(tab_dir, "candidate_genes_across_clusters_kruskal.csv"), row.names = FALSE)
+
+bar_cl <- expr_long |> group_by(gene, cluster_label) |>
+  summarise(mean = mean(log2expr), sem = sd(log2expr) / sqrt(n()), .groups = "drop")
+b1 <- ggplot(bar_cl, aes(cluster_label, mean, fill = cluster_label)) +
+  geom_col() + geom_errorbar(aes(ymin = mean - sem, ymax = mean + sem), width = .3) +
+  facet_wrap(~ gene, scales = "free_y", ncol = 4) +
+  geom_text(data = kw, aes(x = -Inf, y = Inf, label = label), inherit.aes = FALSE,
+            hjust = -0.05, vjust = 1.3, size = 3) +
+  labs(x = NULL, y = "log2 RMA expression", fill = "Cluster",
+       title = "Candidate genes across annotated sample clusters (mean +/- SEM)") +
+  theme_bw() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+b1
+save_plot(b1, "08_Bar_candidate_genes_by_cluster", 13, 7)
+```
+
+### Dot plot — candidate genes by cluster, split by group
+
+```{r dot-cand, fig.width=10, fig.height=6}
+obj$cluster_x_group <- paste(obj$cluster_label, obj$group, sep = " | ")
+dp_cand <- DotPlot(obj, features = cand_present, group.by = "cluster_x_group") +
+  RotatedAxis() + ggtitle("Candidate genes: cluster × (control / T2D)")
+dp_cand
+save_plot(dp_cand, "09_DotPlot_candidate_genes_cluster_by_group", 10, 6)
+```
+
+# Step 10 — Control vs T2D at donor level (limma, paper's covariates)
+
+Each array is one donor, so this is the donor-level comparison. Model:
+`expression ~ group + age + sex + BMI`, contrast T2D − ND, on the **full
+cohort**, the **QC-clean cohort**, and the full cohort **plus an endothelial
+marker score** as a covariate. The last one tests whether a change is more than
+a change in endothelial content.
+
+```{r de-function}
+run_limma <- function(sample_ids, extra_covars = NULL, label = "full") {
+  m <- obj@meta.data[sample_ids, ]
+  m$group <- droplevels(m$group)
+  covars <- c(intersect(params$covariates, colnames(m)), extra_covars)
+  covars <- covars[sapply(covars, function(v) length(unique(na.omit(m[[v]]))) > 1)]
+  m <- m[complete.cases(m[, covars, drop = FALSE]), ]
+  f <- as.formula(paste("~ 0 + group", if (length(covars)) paste("+", paste(covars, collapse = " + "))))
+  design <- model.matrix(f, data = m)
+  colnames(design) <- make.names(sub("^group", "", colnames(design)))
+  fit <- lmFit(expr_f[, rownames(m)], design)
+  ctr <- makeContrasts(contrasts = paste(make.names(params$case_label), "-",
+                                         make.names(params$control_label)), levels = design)
+  fit2 <- eBayes(contrasts.fit(fit, ctr), trend = TRUE)   # trend: variance depends on expression level
+  tt <- topTable(fit2, number = Inf, confint = TRUE, sort.by = "P")
+  tt$gene <- rownames(tt); tt$cohort <- label
+  tt$DE <- abs(tt$logFC) > log2(params$fc_cutoff) & tt$adj.P.Val <= params$fdr_cutoff
+  message(label, ": ", deparse(f), " | n = ", nrow(m), " (", paste(table(m$group), collapse = " vs "),
+          ") | DE genes = ", sum(tt$DE), " (up ", sum(tt$DE & tt$logFC > 0), ", down ", sum(tt$DE & tt$logFC < 0), ")")
+  tt
+}
+```
+
+```{r de-run}
+de_full <- run_limma(colnames(obj), label = "Full cohort")
+de_qc   <- run_limma(colnames(obj)[obj$qc_pass], label = "QC-clean cohort")
+de_endo <- run_limma(colnames(obj), extra_covars = "score_Endothelial",
+                     label = "Full cohort + endothelial-score covariate")
+write.csv(de_full, file.path(tab_dir, "DE_T2D_vs_ND_full_cohort_all_genes.csv"), row.names = FALSE)
+write.csv(de_qc,   file.path(tab_dir, "DE_T2D_vs_ND_QC_clean_all_genes.csv"), row.names = FALSE)
+
+de_cand <- bind_rows(de_full, de_qc, de_endo) |>
+  filter(gene %in% candidate_genes) |>
+  group_by(cohort) |> mutate(padj_within_list = p.adjust(P.Value, "BH")) |> ungroup() |>
+  mutate(note_name = names(candidate_genes)[match(gene, candidate_genes)], FC = 2^logFC,
+         stars = cut(adj.P.Val, c(-Inf, 0.001, 0.01, 0.05, Inf), c("***", "**", "*", "ns"))) |>
+  dplyr::select(cohort, note_name, gene, logFC, CI.L, CI.R, FC, AveExpr, P.Value,
+                adj.P.Val, padj_within_list, DE, stars)
+write.csv(de_cand, file.path(tab_dir, "DE_T2D_vs_ND_candidate_genes.csv"), row.names = FALSE)
+de_cand
+```
+
+> `adj.P.Val` = genome-wide FDR (what the paper used); `padj_within_list` =
+> FDR over the 8 candidate genes only. Say which one you report.
+
+### Bar graph — log2 fold change T2D vs control
+
+```{r bar-de, fig.width=13, fig.height=5}
+b2 <- ggplot(de_cand, aes(gene, logFC, fill = logFC > 0)) +
+  geom_col() + geom_errorbar(aes(ymin = CI.L, ymax = CI.R), width = .3) +
+  geom_hline(yintercept = c(-1, 1) * log2(params$fc_cutoff), linetype = 2, colour = "grey50") +
+  geom_text(aes(label = stars, y = ifelse(logFC > 0, CI.R, CI.L)),
+            vjust = ifelse(de_cand$logFC > 0, -0.4, 1.3), size = 4) +
+  facet_wrap(~ cohort) +
+  scale_fill_manual(values = c(`TRUE` = "#d62728", `FALSE` = "#1f77b4"), labels = c("Down", "Up"), name = NULL) +
+  labs(x = NULL, y = paste0("log2 FC (", params$case_label, " vs ", params$control_label, ") with 95% CI"),
+       title = "Candidate genes: differential expression, limma (genome-wide FDR stars)") +
+  theme_bw() + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+b2
+save_plot(b2, "10_Bar_DE_logFC_candidate_genes", 13, 5)
+```
+
+### Bar graph — donor-level expression, control vs T2D
+
+```{r bar-donor, fig.width=13, fig.height=7}
+donor_sum <- expr_long |> group_by(gene, group) |>
+  summarise(mean = mean(log2expr), sem = sd(log2expr) / sqrt(n()), .groups = "drop")
+stars_full <- de_cand |> filter(cohort == "Full cohort") |> dplyr::select(gene, stars)
+b3 <- ggplot(donor_sum, aes(group, mean, fill = group)) +
+  geom_col(alpha = .7, width = .6) +
+  geom_errorbar(aes(ymin = mean - sem, ymax = mean + sem), width = .2) +
+  geom_jitter(data = expr_long, aes(group, log2expr), inherit.aes = FALSE, width = .15, size = .9, alpha = .6) +
+  geom_text(data = stars_full, aes(x = 1.5, y = Inf, label = stars), inherit.aes = FALSE, vjust = 1.3) +
+  facet_wrap(~ gene, scales = "free_y", ncol = 4) +
+  scale_fill_manual(values = cols3) +
+  labs(x = NULL, y = "log2 RMA expression",
+       title = "Donor-level expression of candidate genes (each dot = one donor; full cohort)") +
+  theme_bw() + theme(legend.position = "none")
+b3
+save_plot(b3, "11_Bar_donor_level_candidate_genes", 13, 7)
+```
+
+### Dot plot — DE summary
+
+```{r dot-de, fig.width=8, fig.height=5}
+d3 <- ggplot(de_cand, aes(cohort, gene, colour = logFC, size = -log10(adj.P.Val))) + geom_point() +
+  scale_colour_gradient2(low = "#1f77b4", mid = "white", high = "#d62728", midpoint = 0) +
+  labs(x = NULL, y = NULL, size = "-log10 FDR", colour = "log2 FC",
+       title = paste("Candidate genes:", params$case_label, "vs", params$control_label)) +
+  theme_bw() + theme(axis.text.x = element_text(angle = 30, hjust = 1))
+d3
+save_plot(d3, "12_DotPlot_DE_summary", 8, 5)
+```
+
+# Step 11 — Save everything
+
+```{r save}
+saveRDS(obj, file.path(params$results_dir, gse, paste0(gse, "_seurat_object.rds")))
+write.csv(obj@meta.data, file.path(tab_dir, "seurat_metadata_final.csv"))
+writeLines(capture.output(sessionInfo()), file.path(params$results_dir, gse, "sessionInfo.txt"))
+list.files(file.path(params$results_dir, gse), recursive = TRUE)
+```
