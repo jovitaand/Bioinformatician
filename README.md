@@ -69,3 +69,13 @@ BiocManager::install(c("oligo", "pd.hugene.1.0.st.v1", "hugene10sttranscriptclus
 ```bash
 python3 tools/rmd2ipynb.py analysis/<file>.Rmd analysis/<file>.ipynb
 ```
+
+## GSE38642 results (real data)
+
+`results/GSE38642/` holds the figures, tables and HTML report from running
+`analysis/GSE38642_microarray_pipeline.Rmd` on the authors' RMA values (63 donors: 54 ND, 9 T2D).
+
+`resources/GPL6244_annotation.csv` maps HuGene 1.0 ST transcript clusters to gene symbols
+(Ensembl BioMart, unique non-junk gene per probe; INS added manually = 7945688). Pass it as
+`annotation_file` when the GPL table or `hugene10sttranscriptcluster.db` is not available.
+Note: GPL6244 has no XIST probe, so the sex check uses chrY genes only.

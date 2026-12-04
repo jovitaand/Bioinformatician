@@ -351,13 +351,27 @@ cor_mat <- cor(expr_gene)
 meta$mean_cor <- (colSums(cor_mat) - 1) / (ncol(cor_mat) - 1)
 meta$low_cor  <- meta$mean_cor < median(meta$mean_cor) - 3 * mad(meta$mean_cor)
 
-y_genes <- intersect(c("RPS4Y1", "DDX3Y", "KDM5D", "UTY", "EIF1AY"), rownames(expr_gene))
-meta$XIST   <- expr_gene["XIST", ]
-meta$chrY   <- colMeans(expr_gene[y_genes, , drop = FALSE])
-meta$sex_expr <- factor(ifelse(meta$chrY > meta$XIST, "M", "F"))
+y_genes <- intersect(c("RPS4Y1", "DDX3Y", "KDM5D", "UTY", "EIF1AY", "USP9Y", "ZFY", "NLGN4Y"), rownames(expr_gene))
+meta$chrY <- colMeans(expr_gene[y_genes, , drop = FALSE])
+if ("XIST" %in% rownames(expr_gene)) {
+  meta$XIST <- expr_gene["XIST", ]
+  meta$sex_expr <- factor(ifelse(meta$chrY > meta$XIST, "M", "F"))
+} else {
+  # Some platforms (e.g. HuGene 1.0 ST gene-level) have no XIST probe: split on chrY genes alone
+  message("XIST not on this platform: inferring sex from chrY genes only")
+  km <- kmeans(meta$chrY, centers = range(meta$chrY))
+  meta$sex_expr <- factor(ifelse(km$cluster == which.max(km$centers), "M", "F"))
+  meta$XIST <- NA_real_
+}
 meta$sex_mismatch <- if ("sex" %in% colnames(meta)) (meta$sex != meta$sex_expr) %in% TRUE else FALSE
-p_s <- ggplot(meta, aes(XIST, chrY, colour = sex, shape = sex_mismatch)) + geom_point(size = 2) +
-  geom_abline(linetype = 2) + theme_bw() + labs(title = "Sex check", colour = "Annotated sex", shape = "Mismatch")
+p_s <- if (all(is.na(meta$XIST))) {
+  ggplot(meta, aes(sex, chrY, colour = sex_expr, shape = sex_mismatch)) + geom_jitter(width = .15, size = 2) +
+    theme_bw() + labs(title = "Sex check (chrY genes)", x = "Annotated sex", y = "mean log2 chrY genes",
+                      colour = "Sex from expression", shape = "Mismatch")
+} else {
+  ggplot(meta, aes(XIST, chrY, colour = sex, shape = sex_mismatch)) + geom_point(size = 2) +
+    geom_abline(linetype = 2) + theme_bw() + labs(title = "Sex check", colour = "Annotated sex", shape = "Mismatch")
+}
 
 for (g in intersect(c("INS", "GCG", "SST", "PRSS1", "CPA1"), rownames(expr_gene))) meta[[paste0("expr_", g)]] <- expr_gene[g, ]
 meta$exocrine_outlier <- meta$expr_PRSS1 > median(meta$expr_PRSS1) + 3 * mad(meta$expr_PRSS1)
